@@ -4,7 +4,11 @@
 - 开标台账、控股历史两张表存 SQLite，均可整表换报（CSV 上传）。
 - 控股表换报前校验：同一企业同一日期至多一个控股方（区间含首不含尾，
   跨年记录同样按区间校验）；任一日期形成控股环也整单退回。
-  校验失败注明日期和企业，旧表继续生效。
+  同一天可能有多组企业同时成环，全部报出；逐家列出涉环企业及各自最早
+  成环日（企业当天沿生效的控股关系能回到自身才算涉环）。校验失败注明
+  日期和企业，旧表继续生效。
+- 退回明细逐条入库、不截断：上传后立即跳转到该批次明细页，换报记录里
+  点开同一批次看到相同结果，几百条也完整保留。
 - 核查页在同一读事务内取两张表的当前版本，保证开标信息、控股链与版号
   来自核查期间同时生效的两张表；控股换报后重查旧标包即使用更正后的历史。
 """
@@ -57,6 +61,12 @@ CREATE TABLE IF NOT EXISTS control_rows(
   start_date TEXT NOT NULL,          -- 含首
   end_date TEXT                      -- 不含尾；NULL = 至今
 );
+CREATE TABLE IF NOT EXISTS version_errors(
+  batch_id INTEGER NOT NULL,         -- versions.id
+  seq INTEGER NOT NULL,
+  message TEXT NOT NULL,
+  PRIMARY KEY(batch_id, seq)
+);
 """
 
 TABLES = {
@@ -86,6 +96,7 @@ SAMPLES = {
 SAMPLE_FILES = {
     "ledger_v1.csv", "ledger_v2.csv",
     "control_v1.csv", "control_v2.csv", "control_bad.csv",
+    "control_multi_cycle.csv",
 }
 
 
@@ -164,36 +175,90 @@ def validate_ledger(recs):
     return rows, errors
 
 
-def find_cycle(edges):
-    """在有向图（子公司 -> 控股方，可能一对多）中找环，返回环上节点列表。"""
-    WHITE, GRAY, BLACK = 0, 1, 2
-    color = defaultdict(int)
-    stack = []
+def find_cycles(edges):
+    """找出有向图（子公司 -> 控股方，可能一对多）中的全部成环企业。
 
-    def dfs(u):
-        color[u] = GRAY
-        stack.append(u)
-        for v in edges.get(u, []):
-            if color[v] == GRAY:
-                return stack[stack.index(v):] + [v]
-            if color[v] == WHITE:
-                r = dfs(v)
-                if r:
-                    return r
-        stack.pop()
-        color[u] = BLACK
-        return None
+    返回 [[企业, ...], ...]：每组为同一个强连通分量（含自环）上的全部企业，
+    组内按名称排序，组间按首个企业名排序。强连通分量即"彼此可达"的极大
+    企业集合；多条链缠成的多个环（如 A→B→A 与 B→C→B）会合并为同一组，
+    不会因只沿一条 DFS 路径找环而漏报同批的其它环。
+    """
+    nodes = set(edges)
+    for vs in edges.values():
+        nodes.update(vs)
+    index, low, on_stack, stack, comps = {}, {}, set(), [], []
+    counter = [0]
 
-    for n in list(edges):
-        if color[n] == WHITE:
-            r = dfs(n)
-            if r:
-                return r
-    return None
+    def strongconnect(v):
+        # 迭代版 Tarjan，避免深链触发递归深度限制
+        work = [(v, iter(edges.get(v, [])))]
+        index[v] = low[v] = counter[0]
+        counter[0] += 1
+        stack.append(v)
+        on_stack.add(v)
+        while work:
+            u, it = work[-1]
+            advanced = False
+            for w in it:
+                if w not in index:
+                    index[w] = low[w] = counter[0]
+                    counter[0] += 1
+                    stack.append(w)
+                    on_stack.add(w)
+                    work.append((w, iter(edges.get(w, []))))
+                    advanced = True
+                    break
+                if w in on_stack:
+                    low[u] = min(low[u], index[w])
+            if advanced:
+                continue
+            work.pop()
+            if work:
+                parent = work[-1][0]
+                low[parent] = min(low[parent], low[u])
+            if low[u] == index[u]:
+                comp = []
+                while True:
+                    w = stack.pop()
+                    on_stack.discard(w)
+                    comp.append(w)
+                    if w == u:
+                        break
+                if len(comp) > 1 or u in edges.get(u, []):
+                    comps.append(sorted(comp))
+
+    for n in sorted(nodes):
+        if n not in index:
+            strongconnect(n)
+    comps.sort()
+    return comps
+
+
+def find_cycle_through(edges, start, comp):
+    """在 comp 这个强连通分量内，找一条从 start 出发并回到 start 的实际环。"""
+    comp = set(comp)
+    path = [start]
+    onpath = {start}
+    stack = [(start, iter(edges.get(start, [])))]
+    while stack:
+        _u, it = stack[-1]
+        for v in it:
+            if v not in comp:
+                continue
+            if v == start:
+                return path + [start]
+            if v not in onpath:
+                path.append(v)
+                onpath.add(v)
+                stack.append((v, iter(edges.get(v, []))))
+                break
+        else:
+            stack.pop()
+            onpath.discard(path.pop())
+    return [start, start]
 
 
 def validate_control(recs):
-    """返回 (rows, errors)。rows 为 dict 列表；有任何错误则整体退回。"""
     rows, errors = [], []
     for r in recs:
         sub, ctl = r["subsidiary"], r["controller"]
@@ -234,47 +299,117 @@ def validate_control(recs):
             if max_end is None or (iv["end"] or INF) > max_end:
                 max_end, max_ctl = iv["end"] or INF, iv["ctl"]
 
-    # 2) 任一日期不得形成控股环：以全部区间端点切分日期，逐段查环
+    # 2) 任一日期不得形成控股环：以全部区间端点切分日期，逐段查环。
+    #    - 同一天可能有多组企业同时成环，须全部找出（按强连通分量取全部环组，
+    #      而不是只取 DFS 找到的第一条环）；
+    #    - "涉环"以当天沿生效关系能否回到自身判定（强连通分量即可回到自身）；
+    #    - 同一企业在多天成环时只记其最早成环日；随后按企业合并成组报告。
     bounds = sorted({x["start"] for x in rows} | {x["end"] for x in rows if x["end"]})
     checkpoints = list(bounds)
     checkpoints.append((bounds[-1] + timedelta(days=1)) if bounds else date.today())
-    seen_cycles = set()
-    for d in checkpoints:
+
+    def edges_on(d):
         edges = defaultdict(list)
         for x in rows:
             if x["start"] <= d and (x["end"] is None or d < x["end"]):
                 edges[x["sub"]].append(x["ctl"])
-        cyc = find_cycle(edges)
-        if cyc:
-            key = tuple(sorted(set(cyc)))
-            if key not in seen_cycles:
-                seen_cycles.add(key)
-                errors.append(f"{d.isoformat()}：控股环 {' → '.join(cyc)}（任一日期形成控股环均须退回）")
+        return edges
+
+    earliest = {}   # 企业 -> 最早成环日
+    parent = {}     # 并查集：同一天同组的成环企业合并
+
+    def find(n):
+        parent.setdefault(n, n)
+        while parent[n] != n:
+            parent[n] = parent[parent[n]]
+            n = parent[n]
+        return n
+
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    for d in checkpoints:
+        for comp in find_cycles(edges_on(d)):
+            for n in comp:
+                earliest.setdefault(n, d)
+                parent.setdefault(n, n)
+            for n in comp[1:]:
+                union(comp[0], n)
+
+    groups = defaultdict(list)
+    for n in earliest:
+        groups[find(n)].append(n)
+    for members in sorted(groups.values(), key=lambda ms: (min(earliest[m] for m in ms), ms)):
+        members.sort(key=lambda m: (earliest[m], m))
+        first_day = min(earliest[m] for m in members)
+        # 在成组首日取一条该企业实际所在的环作为说明；该日必有环可走
+        edges = edges_on(first_day)
+        start = next(m for m in members if earliest[m] == first_day)
+        comp0 = next(c for c in find_cycles(edges) if start in c)
+        path = find_cycle_through(edges, start, comp0)
+        detail = "、".join(f"{m}（最早 {earliest[m].isoformat()}）" for m in members)
+        errors.append(
+            f"{first_day.isoformat()}：控股环 {' → '.join(path)}"
+            f"（涉环企业及各自最早成环日：{detail}；任一日期形成控股环均须退回）")
     return (rows if not errors else None), errors
 
 
 # ---------------------------------------------------------------- 换报
 
+def insert_version(db, table, version, uploaded_at, filename, n_rows, status, errors):
+    """登记一条换报记录，并把退回明细单独逐条存档，不截断、不限条数。"""
+    cur = db.execute(
+        "INSERT INTO versions(table_name,version,uploaded_at,filename,rows,status,message)"
+        " VALUES(?,?,?,?,?,?,?)",
+        (table, version, uploaded_at, filename, n_rows, status,
+         "" if status == "applied" else f"退回 {len(errors)} 条错误，详见明细"))
+    batch_id = cur.lastrowid
+    db.executemany(
+        "INSERT INTO version_errors(batch_id,seq,message) VALUES(?,?,?)",
+        [(batch_id, i, e) for i, e in enumerate(errors, start=1)])
+    return batch_id
+
+
+def record_rejection(db, table, now, filename, errors):
+    """整批退回明细在一个事务内登记，避免只写下一半明细。"""
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        batch_id = insert_version(db, table, None, now, filename, 0, "rejected", errors)
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return batch_id
+
+
+def load_version_errors(db, batch_id):
+    return [r["message"] for r in db.execute(
+        "SELECT message FROM version_errors WHERE batch_id=? ORDER BY seq",
+        (batch_id,))]
+
+
 def replace_table(table, text, filename):
-    """校验并整表替换。返回 (ok, errors, version, n_rows)；失败不改库，旧表继续生效。"""
+    """校验并整表替换。返回 (ok, errors, version, n_rows, batch_id)；
+    失败不改库，旧表继续生效。"""
     label = TABLES[table]["label"]
+    db = get_db()
+    now = datetime.now().isoformat(timespec="seconds")
     try:
         recs = parse_csv(text, TABLES[table]["aliases"])
     except ValueError as e:
-        return False, [f"{label} CSV 解析失败：{e}"], None, 0
+        errors = [f"{label} CSV 解析失败：{e}"]
+        batch_id = record_rejection(db, table, now, filename, errors)
+        return False, errors, None, 0, batch_id
     if table == "ledger":
         rows, errors = validate_ledger(recs)
     else:
         rows, errors = validate_control(recs)
 
-    db = get_db()
-    now = datetime.now().isoformat(timespec="seconds")
     if errors:
-        db.execute(
-            "INSERT INTO versions(table_name,version,uploaded_at,filename,rows,status,message)"
-            " VALUES(?,?,?,?,?,?,?)",
-            (table, None, now, filename, 0, "rejected", "\n".join(errors)[:2000]))
-        return False, errors, None, 0
+        batch_id = record_rejection(db, table, now, filename, errors)
+        return False, errors, None, 0, batch_id
 
     db.execute("BEGIN IMMEDIATE")
     try:
@@ -293,27 +428,27 @@ def replace_table(table, text, filename):
             "INSERT INTO current_version(table_name,version) VALUES(?,?)"
             " ON CONFLICT(table_name) DO UPDATE SET version=excluded.version",
             (table, version))
-        db.execute(
-            "INSERT INTO versions(table_name,version,uploaded_at,filename,rows,status,message)"
-            " VALUES(?,?,?,?,?,?,?)",
-            (table, version, now, filename, len(rows), "applied", ""))
+        batch_id = insert_version(db, table, version, now, filename, len(rows),
+                                  "applied", [])
         db.execute("COMMIT")
     except Exception:
         db.execute("ROLLBACK")
         raise
-    return True, [], version, len(rows)
+    return True, [], version, len(rows), batch_id
 
 
 def do_replace_and_flash(table, text, filename):
+    """换报并提示；退回时返回批次号，由调用方跳转到完整明细页。"""
     label = TABLES[table]["label"]
-    ok, errors, version, n_rows = replace_table(table, text, filename)
+    ok, errors, version, n_rows, batch_id = replace_table(table, text, filename)
     if ok:
         flash(f"{label}换报成功：v{version}（{n_rows} 行数据）", "ok")
-    else:
-        for e in errors:
-            flash(e, "error")
-        flash(f"{label}换报被退回，旧表继续生效", "error")
-    return ok
+        return ok, None
+    # 不在闪存里塞几百条明细（会话 Cookie 有大小限制），只给摘要；
+    # 全部错误逐条入库，明细页完整展示，换报记录里点开同一批次也是同一份结果。
+    flash(f"{label}换报被退回（共 {len(errors)} 条错误），旧表继续生效。", "error")
+    flash(f"已打开批次 #{batch_id} 的完整退回明细。", "info")
+    return ok, batch_id
 
 
 # ---------------------------------------------------------------- 核查
@@ -364,6 +499,28 @@ def index():
                            packages=packages, history=history)
 
 
+@app.route("/history/<int:batch_id>")
+def history_detail(batch_id):
+    db = get_db()
+    batch = db.execute("SELECT * FROM versions WHERE id=?", (batch_id,)).fetchone()
+    if not batch:
+        abort(404)
+    errors = load_version_errors(db, batch_id)
+    return render_template("history.html", batch=batch, errors=errors,
+                           label=TABLES[batch["table_name"]]["label"])
+
+
+def _reject_and_show(table, text, filename):
+    """换报成功回首页；被退回则跳转到本批完整明细页（上传后立即可见）。
+
+    明细页与"换报记录"里点开同一批次是同一个 URL、同一份数据。
+    """
+    ok, batch_id = do_replace_and_flash(table, text, filename)
+    if ok or batch_id is None:
+        return redirect(url_for("index"))
+    return redirect(url_for("history_detail", batch_id=batch_id))
+
+
 @app.route("/upload/<table>", methods=["POST"])
 def upload(table):
     if table not in TABLES:
@@ -377,8 +534,7 @@ def upload(table):
     except UnicodeDecodeError:
         flash("文件须为 UTF-8 编码的 CSV", "error")
         return redirect(url_for("index"))
-    do_replace_and_flash(table, text, f.filename)
-    return redirect(url_for("index"))
+    return _reject_and_show(table, text, f.filename)
 
 
 @app.route("/load_sample/<name>", methods=["POST"])
@@ -387,8 +543,7 @@ def load_sample(name):
         abort(404)
     table, fname = SAMPLES[name]
     with open(os.path.join(SAMPLE_DIR, fname), encoding="utf-8-sig") as f:
-        do_replace_and_flash(table, f.read(), fname)
-    return redirect(url_for("index"))
+        return _reject_and_show(table, f.read(), fname)
 
 
 @app.route("/samples/<path:filename>")

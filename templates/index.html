@@ -33,8 +33,10 @@
   <p class="muted">
     生效区间含首不含尾，生效止留空表示至今；日期格式 YYYY-MM-DD；列名亦可用英文
     （package_no/open_date/bidder_code、subsidiary/controller/start_date/end_date）。<br>
-    控股表换报前校验：同一企业同一日期至多一个控股方（跨年记录按区间校验）；任一日期形成控股环即退回。
-    校验失败注明日期和企业，整单退回，旧表继续生效。
+    控股表换报前校验：同一企业同一日期至多一个控股方（跨年记录按区间校验）；任一日期形成控股环即退回，
+    同一天多组环全部列出，并逐家注明涉环企业及各自最早成环日。
+    校验失败注明日期和企业，整单退回，旧表继续生效；退回后立即打开本批完整明细，
+    换报记录里点开同一批次可见相同结果（明细不截断、不限条数）。
   </p>
 </div>
 
@@ -46,6 +48,7 @@
     <li>下载 <a href="{{ url_for('download_sample', filename='control_v2.csv') }}">control_v2.csv</a>（更正后的控股历史）并在上方换报 → 控股表升为 v2；</li>
     <li>重查 PKG-001：E102 在开标日已无上级，仅剩 E101/E201 共用 E900；PKG-003 变为共用 E800 —— 旧标包用的即是更正后的历史；</li>
     <li>上传 <a href="{{ url_for('download_sample', filename='control_bad.csv') }}">control_bad.csv</a>：因 2024-06-01 企业 E101 双控股方、2023-06-01 控股环 E201→E203→E201 被退回，旧表保留。</li>
+    <li>上传 <a href="{{ url_for('download_sample', filename='control_multi_cycle.csv') }}">control_multi_cycle.csv</a>：同批三组控股环（E201/E203、E301/E401/E501、E601/E602）全部退回，逐家列出涉环企业及各自最早成环日；上传后立即看到完整明细，换报记录里点开同一批次可见相同结果。</li>
   </ol>
   <form class="inline" method="post" action="{{ url_for('load_sample', name='ledger_v1') }}">
     <button class="btn" type="submit">载入示例台账 v1</button>
@@ -59,7 +62,8 @@
     <a href="{{ url_for('download_sample', filename='ledger_v2.csv') }}">ledger_v2.csv</a>、
     <a href="{{ url_for('download_sample', filename='control_v1.csv') }}">control_v1.csv</a>、
     <a href="{{ url_for('download_sample', filename='control_v2.csv') }}">control_v2.csv</a>、
-    <a href="{{ url_for('download_sample', filename='control_bad.csv') }}">control_bad.csv</a>
+    <a href="{{ url_for('download_sample', filename='control_bad.csv') }}">control_bad.csv</a>、
+    <a href="{{ url_for('download_sample', filename='control_multi_cycle.csv') }}">control_multi_cycle.csv</a>
   </p>
 </div>
 
@@ -80,20 +84,24 @@
   {% endif %}
 </div>
 
-<div class="card">
+<div class="card" id="history">
   <h2>换报记录</h2>
   {% if history %}
   <table>
     <tr><th>#</th><th>表</th><th>版号</th><th>时间</th><th>文件名</th><th>结果</th><th>说明</th></tr>
     {% for h in history %}
     <tr>
-      <td>{{ h.id }}</td>
+      <td><a href="{{ url_for('history_detail', batch_id=h.id) }}">#{{ h.id }}</a></td>
       <td>{{ tables[h.table_name].label }}</td>
       <td>{{ 'v' ~ h.version if h.version is not none else '—' }}</td>
       <td>{{ h.uploaded_at }}</td>
       <td>{{ h.filename }}</td>
       <td>{% if h.status == 'applied' %}<span class="ok">已生效</span>{% else %}<span class="warn">已退回</span>{% endif %}</td>
-      <td class="muted" style="white-space:pre-line">{{ h.message }}</td>
+      <td class="muted">
+        {% if h.status == 'rejected' %}
+        <a href="{{ url_for('history_detail', batch_id=h.id) }}">查看完整退回明细</a>
+        {% else %}{{ h.message }}{% endif %}
+      </td>
     </tr>
     {% endfor %}
   </table>

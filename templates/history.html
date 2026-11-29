@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+  <h2>换报批次 #{{ batch.id }} · {{ label }}</h2>
+  <p class="muted">
+    时间：{{ batch.uploaded_at }}　文件名：{{ batch.filename }}
+    {% if batch.status == 'applied' %}
+      <span class="ok">已生效</span>（v{{ batch.version }}，{{ batch.rows }} 行）
+    {% else %}
+      <span class="warn">已退回</span>（旧表继续生效，未占用版号）
+    {% endif %}
+  </p>
+
+  {% if batch.status == 'rejected' %}
+    <h3>退回明细（共 {{ errors|length }} 条）</h3>
+    {% if errors %}
+    <p class="muted">序号按校验顺序排列；同一批次的全部错误均在此完整列出，未做截断。</p>
+    <ol class="error-list">
+      {% for e in errors %}
+      <li>{{ e }}</li>
+      {% endfor %}
+    </ol>
+    {% else %}
+    <p class="muted">该批次没有登记明细。</p>
+    {% endif %}
+  {% else %}
+    <p class="ok">该批次已生效，无退回明细。</p>
+  {% endif %}
+</div>
+<p>
+  <a href="{{ url_for('index') }}">← 返回首页</a>
+  {% if batch.status == 'rejected' %}
+  · <a href="{{ url_for('index') }}#history">在换报记录中查看</a>
+  {% endif %}
+</p>
+{% endblock %}
